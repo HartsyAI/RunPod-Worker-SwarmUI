@@ -9,7 +9,9 @@ name: Release
 # then tag that same commit v<version> and push the tag.
 #
 # It stops when there is no candidate, when the candidate was built from another commit, and when the
-# release tag already exists.
+# release tag already exists as a different image. Every image is checked before any is copied, so a
+# release is never half published; a re-run after a failed copy finishes the promotion. The checks and the
+# copy are in scripts/release_promote.sh.
 
 on:
   push:
@@ -23,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  promote:
+  check:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -33,58 +35,36 @@ jobs:
       REPO: docker.io/kalebbroo/swarmui-worker-runpod
       BACKEND: ${{ matrix.backend }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check publishing is set up
         if: ${{ vars.PUBLISH_IMAGES != 'true' }}
         run: |
           echo "::error::Set the PUBLISH_IMAGES repo variable to 'true' and the Docker Hub secrets before releasing."
           exit 1
-
       - name: Log in to Docker Hub
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: echo "$DOCKERHUB_TOKEN" | skopeo login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+      - name: Check the candidate can be promoted
+        run: bash scripts/release_promote.sh check
 
+  promote:
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [comfyui, hartsyinference]
+    env:
+      REPO: docker.io/kalebbroo/swarmui-worker-runpod
+      BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: echo "$DOCKERHUB_TOKEN" | skopeo login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
       - name: Promote the tested candidate
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::A release tag is v and three numbers, like v1.0.0 (got '$GITHUB_REF_NAME')."
-            exit 1
-          fi
-          candidate="$REPO:rc-$version-$BACKEND"
-          release="$REPO:$version-$BACKEND"
-          series="$REPO:${version%.*}-$BACKEND"
-
-          # Only "there is no such tag" lets a release go ahead. Any other failure (the registry is down, the login
-          # failed) is not proof that the tag is free, and going on could replace a release.
-          if problem="$(skopeo inspect "docker://$release" 2>&1 > /dev/null)"; then
-            echo "::error::$release already exists. A release is never replaced; release a new version instead."
-            exit 1
-          elif ! grep -qi "manifest unknown" <<< "$problem"; then
-            echo "::error::Could not tell whether $release exists: $problem"
-            exit 1
-          fi
-          if ! info="$(skopeo inspect --override-os linux --override-arch amd64 "docker://$candidate")"; then
-            echo "::error::There is no candidate $candidate. Run the CI workflow from main with release version $version, and test its images first."
-            exit 1
-          fi
-          digest="$(jq -r .Digest <<< "$info")"
-          revision="$(jq -r '.Labels["org.opencontainers.image.revision"] // ""' <<< "$info")"
-          built_as="$(jq -r '.Labels["org.opencontainers.image.version"] // ""' <<< "$info")"
-          if [ "$revision" != "$GITHUB_SHA" ]; then
-            echo "::error::$candidate was built from commit $revision, but $GITHUB_REF_NAME points at $GITHUB_SHA. Tag the commit the candidate was built from, or build a new candidate."
-            exit 1
-          fi
-          if [ "$built_as" != "$version" ]; then
-            echo "::error::$candidate says it is version '$built_as', not $version."
-            exit 1
-          fi
-
-          # By digest: the candidate tag could be moved by a new candidate build between the checks above and the copy.
-          skopeo copy --all "docker://$REPO@$digest" "docker://$release"
-          skopeo copy --all "docker://$REPO@$digest" "docker://$series"
-          {
-            echo "### $BACKEND"
-            echo "Promoted \`$candidate\` (\`$digest\`, commit \`$revision\`) to \`$release\` and \`$series\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/release_promote.sh copy

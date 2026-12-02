@@ -32,6 +32,9 @@ WORKER_VERSION = os.environ.get("WORKER_VERSION", "dev")
 PROTOCOL_VERSION = 2
 """Bumped whenever the lease output changes shape, so the client can refuse an incompatible worker."""
 
+BACKEND_RECHECK_SECONDS = 2.0
+"""How long a lease waits before believing a backend that just read as errored."""
+
 log = logging.getLogger("runpod_worker")
 
 SUPERVISOR: Optional[BackgroundSupervisor] = None
@@ -84,6 +87,10 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
     # driver it cannot use, say) would take the lease and then fail every generation, so it refuses the
     # lease with the reason. A backend that is still loading is fine: the client waits for it.
     backends = await SUPERVISOR.check_backends()
+    if backends.status == BACKENDS_ERRORED:
+        # One errored reading can be a backend restarting; the worker's own start-up wants two in a row too.
+        await asyncio.sleep(BACKEND_RECHECK_SECONDS)
+        backends = await SUPERVISOR.check_backends()
     if backends.status == BACKENDS_ERRORED:
         yield _error("This worker's SwarmUI backend failed to start"
                      + (f": {backends.error}" if backends.error else ". The worker's log has the reason."), "backend_failed")

@@ -44,9 +44,12 @@ class FakeSupervisor:
         self.end_delay = 0.0
         self.backends = FakeBackends()
         self.backend_checks = 0
+        self.then: list[FakeBackends] = []
 
     async def check_backends(self) -> FakeBackends:
         self.backend_checks += 1
+        if self.then:
+            self.backends = self.then.pop(0)
         return self.backends
 
     def state_report(self) -> dict:
@@ -78,6 +81,7 @@ def fake(monkeypatch):
     sup = FakeSupervisor()
     monkeypatch.setattr(handler_mod, "SUPERVISOR", sup)
     monkeypatch.setattr(handler_mod, "POD_ID", "abc123")
+    monkeypatch.setattr(handler_mod, "BACKEND_RECHECK_SECONDS", 0.0)
     return sup
 
 
@@ -114,6 +118,18 @@ def test_a_worker_whose_backend_failed_refuses_the_lease_and_says_why(fake):
     assert "log has the reason" in asyncio.run(collect({"input": {"action": "lease"}}))[0]["error"]
     fake.backends = FakeBackends("none")
     assert asyncio.run(collect({"input": {"action": "lease"}}))[0]["error_id"] == "backend_failed"
+
+
+def test_one_errored_reading_is_checked_again_before_refusing(fake):
+    # A backend that is restarting reads as errored for a moment; the lease should not be lost to it.
+    fake.then = [FakeBackends("errored", "restarting"), FakeBackends("running")]
+    first = asyncio.run(collect({"input": {"action": "lease"}}))[0]
+    assert first["success"] and first["backends"]["status"] == "running"
+    assert fake.backend_checks == 2
+    # Errored twice in a row is a failure.
+    fake.then = [FakeBackends("errored", "a"), FakeBackends("errored", "b")]
+    refused = asyncio.run(collect({"input": {"action": "lease"}}))[0]
+    assert refused["error_id"] == "backend_failed" and refused["error"].endswith(": b")
 
 
 @pytest.mark.parametrize("state", ["loading", "unknown"])
@@ -174,6 +190,7 @@ def test_busy_worker_refuses_second_lease(fake):
 
 def test_health_and_unknown_action(fake):
     health = asyncio.run(collect({"input": {"action": "health"}}))[0]
+    assert fake.backend_checks == 1  # health reads the backends' state now, not the one remembered from startup
     assert health["success"] and health["worker_id"] == "abc123"
     assert health["backends"]["status"] == "running" and health["models"]["files"] == 3
     unknown = asyncio.run(collect({"input": {"action": "wakeup"}}))[0]

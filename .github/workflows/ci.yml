@@ -45,11 +45,27 @@ jobs:
       - name: Base commit
         id: base
         env:
-          PINNED: ${{ vars.BASE_IMAGE_COMFYUI }}
+          PINNED_COMFYUI: ${{ vars.BASE_IMAGE_COMFYUI }}
+          PINNED_HARTSYINFERENCE: ${{ vars.BASE_IMAGE_HARTSYINFERENCE }}
         run: |
+          set -euo pipefail
           ref="$BASE_REF"
-          if [ -n "$PINNED" ]; then
-            ref="$(skopeo inspect --override-os linux --override-arch amd64 "docker://docker.io/$PINNED" | jq -r '.Labels["org.opencontainers.image.revision"]')"
+          seen=""
+          for pinned in "$PINNED_COMFYUI" "$PINNED_HARTSYINFERENCE"; do
+            [ -n "$pinned" ] || continue
+            rev="$(skopeo inspect --override-os linux --override-arch amd64 "docker://docker.io/$pinned" | jq -r '.Labels["org.opencontainers.image.revision"] // empty')"
+            if [ -z "$rev" ]; then
+              echo "::error::$pinned has no revision label, so the tests cannot be run against the commit it was built from."
+              exit 1
+            fi
+            if [ -n "$seen" ] && [ "$seen" != "$rev" ]; then
+              echo "::error::The pinned base images were built from different commits ($seen and $rev)."
+              exit 1
+            fi
+            seen="$rev"
+          done
+          if [ -n "$seen" ]; then
+            ref="$seen"
           fi
           echo "Testing against SwarmUI-Worker-Base at $ref"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -80,7 +96,7 @@ jobs:
     env:
       LOCAL_TAG: swarmui-worker-runpod:ci-${{ matrix.backend }}
       RELEASE_VERSION: ${{ inputs.release_version }}
-      PINNED_BASE: ${{ matrix.backend == 'comfyui' && vars.BASE_IMAGE_COMFYUI || vars.BASE_IMAGE_HARTSYINFERENCE }}
+      PINNED_BASE: ${{ vars[format('BASE_IMAGE_{0}', matrix.backend)] }}
       # Publishing is opt-in: set the PUBLISH_IMAGES repo variable to 'true' once the Docker Hub secrets can push to kalebbroo/.
       CAN_PUSH: ${{ vars.PUBLISH_IMAGES == 'true' && secrets.DOCKERHUB_TOKEN != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
