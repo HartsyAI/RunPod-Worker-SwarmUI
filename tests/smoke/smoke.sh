@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # CPU smoke test for a built RunPod worker image. Usage: tests/smoke/smoke.sh <image>
-#   1. The entrypoint picks the models by the worker config's volume_path, and stops on an invalid config.
+#   1. The worker picks its Models folder by the worker config's volume_path, or RunPod's mount points,
+#      and stops on an invalid config.
 #   2. Serverless: drives one real lease through the handler (tests/smoke/lease_smoke.py): the lease
 #      token opens the gateway, no token is refused, the token dies when the lease releases, and the
 #      lease reports the worker's backends and the models on its volume.
@@ -34,32 +35,43 @@ fail() {
 
 [ "$BACKEND" = comfyui ] || [ "$BACKEND" = hartsyinference ] || fail "the image does not say which backend it has (label ai.hartsy.swarmui.backend: '$BACKEND')"
 
-echo "== Worker config in the entrypoint =="
-# An unknown mode stops the entrypoint right after it has picked the models.
-entrypoint() {
-    # entrypoint <worker config JSON> [docker run options...]: the entrypoint's output for that config.
+echo "== Where the worker looks for its models =="
+# What the worker will pick as its Models folder, asked of the image without starting the worker.
+model_root() {
+    # model_root <worker config JSON> [docker run options...]: prints the folder (nothing when there is none).
+    # How it was chosen goes to model_root.why, kept apart so that an explanation is never read as the answer.
     local config="$1"
     shift
-    docker run --rm "$@" -e SWARM_MODE=none -e SWARMUI_WORKER_CONFIG="$config" "$IMAGE" 2>&1 || true
+    docker run --rm "$@" -e SWARMUI_WORKER_CONFIG="$config" --entrypoint /opt/worker/venv/bin/python "$IMAGE" \
+        -m swarmui_worker.startup model_root 2> model_root.why || true
+    cat model_root.why >> "$LOG"
 }
-out="$(entrypoint '{"volume_path":"/data"}' --tmpfs /data/Models)"
+out="$(model_root '{"volume_path":"/data"}' --tmpfs /data/Models)"
 echo "$out" >> "$LOG"
-grep -qF "models: /data/Models" <<< "$out" || fail "the entrypoint did not use the config's volume_path"
-out="$(entrypoint '{"volume_path":"/data/Models"}' --tmpfs /data/Models)"
+[ "$out" = "/data/Models" ] || fail "the worker config's volume_path was not used: '$out'"
+out="$(model_root '{"volume_path":"/data/Models"}' --tmpfs /data/Models)"
 echo "$out" >> "$LOG"
-grep -qF "models: /data/Models" <<< "$out" || fail "a volume_path that is the Models folder itself was not used as it is"
-# A configured path with no models is used and reported. The image must not go and find another one.
-out="$(entrypoint '{"volume_path":"/data"}' --tmpfs /data --tmpfs /workspace/Models)"
+[ "$out" = "/data/Models" ] || fail "a volume_path that is the Models folder itself was not used as it is: '$out'"
+# A configured volume with no Models folder (a new, empty one) is reported, and no other path stands in for it.
+out="$(model_root '{"volume_path":"/data"}' --tmpfs /data --tmpfs /workspace/Models)"
 echo "$out" >> "$LOG"
-grep -qF "models: /data" <<< "$out" || fail "a configured volume path with no Models folder was replaced by another path"
-grep -qF "holds no Models folder" <<< "$out" || fail "a configured volume path with no Models folder was not reported"
-out="$(entrypoint '{}' --tmpfs /workspace/Models)"
+[ -z "$out" ] || fail "a configured volume path with no Models folder was replaced by another path: '$out'"
+grep -qF "holds no Models folder" model_root.why || fail "a configured volume path with no Models folder was not reported"
+# With no volume path, RunPod's own mount points are searched: serverless's first, then a pod's.
+out="$(model_root '{}' --tmpfs /workspace/Models)"
 echo "$out" >> "$LOG"
-grep -qF "models: /workspace/Models" <<< "$out" || fail "the usual mount points were not searched when no volume path is configured"
-out="$(entrypoint '{"unknown":1}')"
+[ "$out" = "/workspace/Models" ] || fail "a pod's /workspace volume was not found: '$out'"
+out="$(model_root '{}' --tmpfs /runpod-volume/Models --tmpfs /workspace/Models)"
+echo "$out" >> "$LOG"
+[ "$out" = "/runpod-volume/Models" ] || fail "a serverless worker's /runpod-volume was not found first: '$out'"
+
+echo "== An invalid worker config stops the worker =="
+set +e
+out="$(docker run --rm -e SWARM_MODE=pod -e SWARMUI_WORKER_CONFIG='{"unknown":1}' "$IMAGE" 2>&1)"; code=$?
+set -e
 echo "$out" >> "$LOG"
 grep -qF "Invalid configuration: SWARMUI_WORKER_CONFIG" <<< "$out" || fail "an invalid config was not reported"
-grep -qF "starting in" <<< "$out" && fail "the entrypoint carried on with an invalid config"
+[ $code -eq 2 ] || fail "the worker carried on with an invalid config (exit $code)"
 
 # A real, tiny safetensors file, so the worker counts it as a model.
 mkdir -p "$MODELS/Models/Stable-Diffusion"

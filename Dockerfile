@@ -40,7 +40,10 @@ RUN /opt/worker/venv/bin/python /build/write_manifest.py --provider runpod --ver
       --set "base_image=$BASE"
 
 # The SDK prints at DEBUG by default, which logs every streamed output, lease tokens included.
+# SWARMUI_VOLUME_MOUNTS: where RunPod mounts a network volume (serverless, then pods). The worker looks for its
+# models there when the worker config names no volume path.
 ENV RUNPOD_LOG_LEVEL=INFO \
-    WORKER_VERSION=${VERSION}
+    WORKER_VERSION=${VERSION} \
+    SWARMUI_VOLUME_MOUNTS=/runpod-volume:/workspace
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/bin/bash", "/opt/worker/entrypoint.sh"]
