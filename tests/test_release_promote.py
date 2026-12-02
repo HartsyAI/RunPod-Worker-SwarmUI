@@ -84,7 +84,7 @@ def test_check_copies_nothing(registry):
     (lambda r: put(r, "rc-1.2.3-comfyui", "sha256:cand", "9.9.9"), "says it is version"),
     (lambda r: (put(r, "rc-1.2.3-comfyui", "sha256:cand", "1.2.3"), put(r, "1.2.3-comfyui", "sha256:other", "1.2.3")),
      "already exists and is not this candidate"),
-    (lambda r: (put(r, "rc-1.2.3-comfyui", "sha256:cand", "1.2.3"), (r / "_down").write_text("")), "Could not tell"),
+    (lambda r: (put(r, "rc-1.2.3-comfyui", "sha256:cand", "1.2.3"), (r / "_down").write_text("")), "Could not read the candidate"),
 ])
 def test_refuses_what_it_should_and_copies_nothing(registry, setup, message):
     setup(registry)
