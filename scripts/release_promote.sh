@@ -31,7 +31,11 @@ inspect() { skopeo inspect --override-os linux --override-arch amd64 "docker://$
 absent() { grep -qi "manifest unknown" "$err"; }
 
 if ! info="$(inspect "$candidate")"; then
-    echo "::error::There is no candidate $candidate. Run the CI workflow from main with release version $version, and test its images first."
+    if absent; then
+        echo "::error::There is no candidate $candidate. Run the CI workflow from main with release version $version, and test its images first."
+    else
+        echo "::error::Could not read the candidate $candidate: $(cat "$err")"
+    fi
     exit 1
 fi
 digest="$(jq -r .Digest <<< "$info")"
