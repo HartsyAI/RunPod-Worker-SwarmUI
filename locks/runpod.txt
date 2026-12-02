@@ -1,0 +1,6 @@
+# The complete Python environment of the worker's venv (/opt/worker/venv) in this image: the base image's packages
+# and the RunPod SDK's, every one at an exact version.
+# The image is built to this file, and CI fails when `pip freeze --all` in the built image differs from it.
+# To change a version on purpose, or after CI reports a difference you accept, replace the lines below with the
+# freeze CI uploaded (the "locks" artifact of the image job). Sorted without regard to case.
+# Not generated yet: the first CI run on this branch reports the environment it resolved.

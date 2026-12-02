@@ -26,7 +26,7 @@ import runpod
 
 from swarmui_worker import logs
 from swarmui_worker.config import ConfigError, WorkerConfig
-from swarmui_worker.supervisor import BackgroundSupervisor
+from swarmui_worker.supervisor import BACKENDS_ERRORED, BACKENDS_NONE, BackgroundSupervisor
 
 WORKER_VERSION = os.environ.get("WORKER_VERSION", "dev")
 PROTOCOL_VERSION = 2
@@ -65,7 +65,9 @@ async def handler(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
         async for output in _lease(job):
             yield output
     elif action == "health":
-        yield {"success": True, "worker_id": POD_ID, "version": WORKER_VERSION, "protocol": PROTOCOL_VERSION}
+        await SUPERVISOR.check_backends()
+        yield {"success": True, "worker_id": POD_ID, "version": WORKER_VERSION, "protocol": PROTOCOL_VERSION,
+               **SUPERVISOR.state_report()}
     else:
         yield _error(f"Unknown action '{action}'. This worker supports 'lease' and 'health'.", "unknown_action")
 
@@ -78,6 +80,17 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
     requested = (_number(job_input.get("idle_seconds")), _number(job_input.get("startup_grace_seconds")),
                  _number(job_input.get("max_lease_seconds")))
     idle, grace, cap = SUPERVISOR.lease_limits(*requested)
+    # SwarmUI answering says nothing about its backends. A worker whose backend failed to start (a GPU
+    # driver it cannot use, say) would take the lease and then fail every generation, so it refuses the
+    # lease with the reason. A backend that is still loading is fine: the client waits for it.
+    backends = await SUPERVISOR.check_backends()
+    if backends.status == BACKENDS_ERRORED:
+        yield _error("This worker's SwarmUI backend failed to start"
+                     + (f": {backends.error}" if backends.error else ". The worker's log has the reason."), "backend_failed")
+        return
+    if backends.status == BACKENDS_NONE:
+        yield _error("This worker's SwarmUI has no backend, so it cannot generate.", "backend_failed")
+        return
     try:
         lease = await SUPERVISOR.begin_lease()
     except RuntimeError as ex:
@@ -97,6 +110,9 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
             "idle_seconds": idle,
             "startup_grace_seconds": grace,
             "max_lease_seconds": cap,
+            # What the worker can do: "models" (where they come from, how many) and "backends" (their state).
+            # The same object from every provider's worker; see SwarmUI-Worker-Base.
+            **SUPERVISOR.state_report(),
         }
         reason = await SUPERVISOR.wait_for_release(*requested)
         # Revoke before reporting the release: a generator pauses at each yield, so revoking after it

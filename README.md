@@ -13,7 +13,15 @@ It is built on [SwarmUI-Worker-Base](https://github.com/HartsyAI/SwarmUI-Worker-
 | ComfyUI | `2.0.0-comfyui` | Full ComfyUI backend. The widest model support. |
 | HartsyInference | `2.0.0-hartsyinference` | Hartsy's pure C# backend. A smaller image and a faster cold start. |
 
-Pin a release version in production. `edge-<backend>` tracks `main`.
+Pin a release version in production. A release is never rebuilt or replaced. `edge-<backend>` tracks `main`, `pr-<number>-<backend>` is a pull request's build and `rc-<version>-<backend>` is a release candidate; those three move, and are not for production.
+
+What an image was built from, down to every Python package, is in the image:
+
+```bash
+docker run --rm --entrypoint cat kalebbroo/swarmui-worker-runpod:2.0.0-comfyui /opt/worker/build-manifest.json
+```
+
+**Extensions and custom nodes.** These images hold SwarmUI and one backend, with no SwarmUI extensions or ComfyUI custom nodes of your own. A worker ignores the settings of an extension it does not have, so the image generates without them and says nothing. Extensions and nodes on the network volume are not loaded.
 
 ## How it works
 
@@ -23,7 +31,7 @@ Pin a release version in production. `edge-<backend>` tracks `main`.
 
 ## Serverless setup
 
-1. **Network volume.** Create one in the data center you want, and put your models in `Models/` at its root: `Models/Stable-Diffusion`, `Models/Lora`, `Models/VAE`, and so on (SwarmUI's standard layout). Volumes from version 1 of this image (`SwarmUI/Models/`) are detected and used as they are.
+1. **Network volume.** Create one in the data center you want, and put your models in `Models/` at its root: `Models/Stable-Diffusion`, `Models/Lora`, `Models/VAE`, and so on (SwarmUI's standard layout). Volumes from version 1 of this image (`SwarmUI/Models/`) are detected and used as they are. If a volume has both folders, `SwarmUI/Models` is used unless it holds no models and `Models` does; the worker's log says which it chose. Put everything a model needs on the volume (its text encoder and VAE too): what SwarmUI downloads on a worker is lost when the worker stops.
 2. **Endpoint.** Create a **Queue**-type serverless endpoint from `kalebbroo/swarmui-worker-runpod:<version>-<backend>`:
 
    | Setting | Value |
@@ -52,15 +60,15 @@ To run one by hand: create a pod from the same image, attach your network volume
 
 ## Configuration
 
-These are environment variables on the endpoint or pod. The defaults suit most setups.
+These are environment variables on the endpoint or pod. The defaults suit most setups. A pod runs until it is stopped: nothing in the image shuts a pod down when it is idle (the Cloud Backends extension stops the pods it starts).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SWARMUI_IDLE_SECONDS` | `120` | How long a worker may sit with no generation before it shuts down. Lower saves money; higher avoids cold starts between bursts. |
-| `SWARMUI_STARTUP_GRACE_SECONDS` | `600` | How long a new worker waits for its first generation. |
-| `SWARMUI_MAX_LEASE_SECONDS` | `3600` | Longest a single lease lasts. Keep the endpoint's execution timeout above it. |
-| `SWARMUI_MODEL_ROOT` | detected on the volume | Where the models are. |
-| `SWARMUI_WORKER_CONFIG` | *(none)* | The [worker config](https://github.com/HartsyAI/SwarmUI-Worker-Base#worker-config), one JSON object: `worker_token`, `public_port` and `volume_path`. Pods need a `worker_token`. Serverless workers refuse to start with one, because each lease must get its own token. Without `volume_path`, the volume is looked for at `/runpod-volume` and `/workspace`. |
+| `SWARMUI_IDLE_SECONDS` | `120` | Serverless only. How long a worker may sit with no generation before it shuts down. Lower saves money; higher avoids cold starts between bursts. |
+| `SWARMUI_STARTUP_GRACE_SECONDS` | `600` | Serverless only. How long a new worker waits for its first generation. |
+| `SWARMUI_MAX_LEASE_SECONDS` | `3600` | Serverless only. Longest a single lease lasts. Keep the endpoint's execution timeout above it. |
+| `SWARMUI_MODEL_ROOT` | detected on the volume | The Models folder to use, exactly as given. Set it only to override the detection. |
+| `SWARMUI_WORKER_CONFIG` | *(none)* | The [worker config](https://github.com/HartsyAI/SwarmUI-Worker-Base#worker-config), one JSON object: `worker_token`, `public_port` and `volume_path`. Pods need a `worker_token`. Serverless workers refuse to start with one, because each lease must get its own token. With a `volume_path`, only that path is searched for models (it can be the Models folder itself); a path with no models is reported, and no other path is used instead. Without one, the volume is looked for at `/runpod-volume` and `/workspace`. |
 | `SWARM_MODE` | `auto` | `serverless` or `pod`. Detected from `RUNPOD_ENDPOINT_ID`. |
 
 The base image's full list is in the [SwarmUI-Worker-Base README](https://github.com/HartsyAI/SwarmUI-Worker-Base#configuration).
@@ -69,8 +77,10 @@ The base image's full list is in the [SwarmUI-Worker-Base README](https://github
 
 The Cloud Backends extension is the intended client. The protocol, for reference:
 
-- `{"input": {"action": "lease"}}` is an async job. Read `GET /v2/<endpoint>/stream/<job_id>`. The first output is `{"success": true, "public_url": ..., "token": ..., "worker_id": ..., "lease": ..., "version": ..., "protocol": 2, "idle_seconds": ..., "startup_grace_seconds": ..., "max_lease_seconds": ...}`. Optional inputs `idle_seconds`, `startup_grace_seconds` and `max_lease_seconds` set the lease's limits, within safe bounds. The job completes with `{"released": true, "reason": ...}` when the lease ends (`idle`, `startup_grace_expired`, `max_lifetime`, `swarmui_unresponsive` or `swarmui_exited`). Cancelling the job ends the lease at once.
-- `{"input": {"action": "health"}}` returns the worker version and protocol.
+- `{"input": {"action": "lease"}}` is an async job. Read `GET /v2/<endpoint>/stream/<job_id>`. The first output is `{"success": true, "public_url": ..., "token": ..., "worker_id": ..., "lease": ..., "version": ..., "protocol": 2, "idle_seconds": ..., "startup_grace_seconds": ..., "max_lease_seconds": ..., "models": {...}, "backends": {...}}`. Optional inputs `idle_seconds`, `startup_grace_seconds` and `max_lease_seconds` set the lease's limits, within safe bounds. The job completes with `{"released": true, "reason": ...}` when the lease ends (`idle`, `startup_grace_expired`, `max_lifetime`, `swarmui_unresponsive` or `swarmui_exited`). Cancelling the job ends the lease at once.
+- `models` and `backends` say what the worker can do, in the [same shape from every provider's worker](https://github.com/HartsyAI/SwarmUI-Worker-Base#building-a-provider-image). `models.status` is `ready`, `empty`, `no_model_root` or `failed`, with the folder, the number of model files, and how many models baked into the image a volume is hiding. `backends.status` is `running` or `loading`.
+- A worker whose backend failed to start refuses the lease: the first and only output is `{"success": false, "error_id": "backend_failed", "error": ...}`, with SwarmUI's own error where there is one (a GPU driver the backend cannot use, for example). No token is issued.
+- `{"input": {"action": "health"}}` returns the worker version, the protocol, and the same `models` and `backends`.
 
 Send requests to `public_url` with `Authorization: Bearer <token>`. HTTP responses through RunPod's proxy are limited to 100 seconds, so run generations over SwarmUI's WebSocket API (SwarmUI's own Swarm API backend does this).
 
@@ -87,12 +97,31 @@ Version 1 installed SwarmUI and ComfyUI onto the network volume, and ran SwarmUI
 ```bash
 git clone https://github.com/HartsyAI/SwarmUI-Worker-Base ../SwarmUI-Worker-Base
 PYTHONPATH=../SwarmUI-Worker-Base/src python -m pytest tests
+# On the released base image:
 docker build --build-arg BACKEND=comfyui -t swarmui-worker-runpod:local .
-# To build on unreleased base changes instead (CI does this for edge and PR images):
-docker build --build-arg BACKEND=comfyui -t kalebbroo/swarmui-worker-base:source-comfyui ../SwarmUI-Worker-Base
-docker build --build-arg BACKEND=comfyui --build-arg BASE_VERSION=source -t swarmui-worker-runpod:local .
+# On unreleased base changes instead:
+docker build --build-arg BACKEND=comfyui -t swarmui-worker-base:local-comfyui ../SwarmUI-Worker-Base
+docker build --build-arg BASE=swarmui-worker-base:local-comfyui -t swarmui-worker-runpod:local .
 bash tests/smoke/smoke.sh swarmui-worker-runpod:local
 ```
+
+`locks/runpod.txt` lists every Python package in the worker's venv at an exact version: the base image's and the RunPod SDK's. CI fails when the built image differs from it, and uploads what it found as the `locks-<backend>` artifact, which is the file's new contents.
+
+### Which base image CI builds on
+
+- **By default** CI builds the base image from source, from the branch in the `BASE_REF` repo variable (`main`).
+- **To build on one exact base image**, set the repo variables `BASE_IMAGE_COMFYUI` and `BASE_IMAGE_HARTSYINFERENCE` to that image by digest, for example `kalebbroo/swarmui-worker-base@sha256:...`. Use this to test against a base pull request's image, and for release candidates, which must be built on base release candidates.
+
+## Releasing
+
+A release is a tested image given its release tags. Nothing is built for it.
+
+1. Set `BASE_IMAGE_COMFYUI` and `BASE_IMAGE_HARTSYINFERENCE` to the base release (or release candidate) to build on, by digest.
+2. From `main`, run the **CI** workflow by hand with the release version, for example `2.0.0`. It builds, tests and pushes `rc-2.0.0-<backend>`.
+3. Test those images on real GPUs.
+4. Tag the commit they were built from `v2.0.0` and push the tag. The **Release** workflow copies each candidate, by digest, to `2.0.0-<backend>` and `2.0-<backend>`.
+
+The Release workflow stops if there is no candidate, if the candidate was built from a different commit than the tag, or if the release tag already exists. The CI workflow cannot publish a release tag at all.
 
 ## License
 

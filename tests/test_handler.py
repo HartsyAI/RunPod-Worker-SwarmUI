@@ -28,6 +28,12 @@ class FakeConfig:
     max_seconds = 3600.0
 
 
+@dataclass
+class FakeBackends:
+    status: str = "running"
+    error: str = ""
+
+
 class FakeSupervisor:
     def __init__(self, release_after: float = 0.0, busy: bool = False):
         self.config = FakeConfig()
@@ -36,6 +42,16 @@ class FakeSupervisor:
         self.began = 0
         self.ended = 0
         self.end_delay = 0.0
+        self.backends = FakeBackends()
+        self.backend_checks = 0
+
+    async def check_backends(self) -> FakeBackends:
+        self.backend_checks += 1
+        return self.backends
+
+    def state_report(self) -> dict:
+        return {"models": {"status": "ready", "root": "/runpod-volume/Models", "files": 3, "hidden_baked_files": 0, "detail": ""},
+                "backends": {"status": self.backends.status, "backends": [], "error": self.backends.error}}
 
     async def begin_lease(self) -> FakeLease:
         if self.busy:
@@ -77,6 +93,34 @@ def test_lease_streams_address_then_release(fake):
     assert first["protocol"] == handler_mod.PROTOCOL_VERSION
     assert last == {"success": True, "released": True, "reason": "idle"}
     assert fake.began == 1 and fake.ended == 1
+
+
+def test_lease_reports_the_workers_models_and_backends(fake):
+    first = asyncio.run(collect({"input": {"action": "lease"}}))[0]
+    assert first["models"] == {"status": "ready", "root": "/runpod-volume/Models", "files": 3, "hidden_baked_files": 0, "detail": ""}
+    assert first["backends"]["status"] == "running"
+    # The state is read when the lease is asked for, not remembered from startup.
+    assert fake.backend_checks == 1
+
+
+def test_a_worker_whose_backend_failed_refuses_the_lease_and_says_why(fake):
+    fake.backends = FakeBackends("errored", "CUDA driver 550 is older than the required 580")
+    outputs = asyncio.run(collect({"input": {"action": "lease"}}))
+    assert outputs == [{"success": False, "error_id": "backend_failed",
+                        "error": "This worker's SwarmUI backend failed to start: CUDA driver 550 is older than the required 580"}]
+    # No lease was opened, so there is no token to revoke.
+    assert fake.began == 0 and fake.ended == 0
+    fake.backends = FakeBackends("errored")
+    assert "log has the reason" in asyncio.run(collect({"input": {"action": "lease"}}))[0]["error"]
+    fake.backends = FakeBackends("none")
+    assert asyncio.run(collect({"input": {"action": "lease"}}))[0]["error_id"] == "backend_failed"
+
+
+@pytest.mark.parametrize("state", ["loading", "unknown"])
+def test_a_backend_that_is_still_loading_does_not_block_the_lease(fake, state):
+    fake.backends = FakeBackends(state)
+    first = asyncio.run(collect({"input": {"action": "lease"}}))[0]
+    assert first["success"] and first["backends"]["status"] == state
 
 
 def test_lease_is_the_default_action(fake):
@@ -131,6 +175,7 @@ def test_busy_worker_refuses_second_lease(fake):
 def test_health_and_unknown_action(fake):
     health = asyncio.run(collect({"input": {"action": "health"}}))[0]
     assert health["success"] and health["worker_id"] == "abc123"
+    assert health["backends"]["status"] == "running" and health["models"]["files"] == 3
     unknown = asyncio.run(collect({"input": {"action": "wakeup"}}))[0]
     assert unknown["error_id"] == "unknown_action"
 

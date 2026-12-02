@@ -1,39 +1,67 @@
 name: CI
 
+# Builds and tests the image for each backend, and publishes what passed:
+#   pull request            -> pr-<number>-<backend>
+#   push to main            -> edge-<backend>
+#   manual run with a       -> rc-<version>-<backend>, a release candidate. Run it from main.
+#   release version
+# This workflow never publishes a release tag. A release is a tested candidate promoted as it is,
+# by the Release workflow, when its v<version> tag is pushed. Nothing is rebuilt for a release.
+#
+# Which base image it builds on:
+#   - By default, SwarmUI-Worker-Base built from source, from the branch in the BASE_REF repo variable (main).
+#   - With the repo variables BASE_IMAGE_COMFYUI and BASE_IMAGE_HARTSYINFERENCE set to an image by digest
+#     (kalebbroo/swarmui-worker-base@sha256:...), exactly that image. Use it to test against a base pull
+#     request's image. Release candidates require it, and require a base release or release candidate.
+
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: Build a release candidate for this version (for example 2.0.0). Run from main.
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ inputs.release_version || 'build' }}
   cancel-in-progress: true
 
 env:
-  # Release tags build on the published base release in the BASE_VERSION repo variable (e.g. 1.0.0).
-  # Everything else builds the base from BASE_REF in the same job, so edge and PR images track base main.
-  BASE_VERSION: ${{ github.ref_type == 'tag' && vars.BASE_VERSION || 'source' }}
-  BASE_REF: ${{ github.ref_type == 'tag' && format('v{0}', vars.BASE_VERSION) || vars.BASE_REF || 'main' }}
+  BASE_REPO: https://github.com/HartsyAI/SwarmUI-Worker-Base
+  BASE_REF: ${{ vars.BASE_REF || 'main' }}
 
 jobs:
   unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The tests run against the base image's own worker code: the pinned image's commit, or BASE_REF.
+      - name: Base commit
+        id: base
+        env:
+          PINNED: ${{ vars.BASE_IMAGE_COMFYUI }}
+        run: |
+          ref="$BASE_REF"
+          if [ -n "$PINNED" ]; then
+            ref="$(skopeo inspect --override-os linux --override-arch amd64 "docker://docker.io/$PINNED" | jq -r '.Labels["org.opencontainers.image.revision"]')"
+          fi
+          echo "Testing against SwarmUI-Worker-Base at $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: HartsyAI/SwarmUI-Worker-Base
-          ref: ${{ env.BASE_REF }}
+          ref: ${{ steps.base.outputs.ref }}
           path: .base
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-      - run: pip install "aiohttp>=3.10,<4" "pytest>=8" pyflakes
+      - run: pip install -r .base/docker/locks/worker.txt "pytest>=8" pyflakes
       - run: python -m pyflakes src tests
         env:
           PYTHONPATH: .base/src
@@ -51,8 +79,10 @@ jobs:
         backend: [comfyui, hartsyinference]
     env:
       LOCAL_TAG: swarmui-worker-runpod:ci-${{ matrix.backend }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
+      PINNED_BASE: ${{ matrix.backend == 'comfyui' && vars.BASE_IMAGE_COMFYUI || vars.BASE_IMAGE_HARTSYINFERENCE }}
       # Publishing is opt-in: set the PUBLISH_IMAGES repo variable to 'true' once the Docker Hub secrets can push to kalebbroo/.
-      CAN_PUSH: ${{ vars.PUBLISH_IMAGES == 'true' && secrets.DOCKERHUB_TOKEN != '' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      CAN_PUSH: ${{ vars.PUBLISH_IMAGES == 'true' && secrets.DOCKERHUB_TOKEN != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     steps:
       # The ComfyUI base image is large (CUDA runtime plus torch); a hosted runner starts with ~14 GB free.
       - name: Free runner disk space
@@ -64,31 +94,105 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Plain `docker build` on the runner's daemon throughout, so the Build step can use the base image
-      # this step produced without a registry in between.
-      - name: Base image
+      - name: Version
+        id: version
         run: |
-          base="kalebbroo/swarmui-worker-base:${BASE_VERSION}-${{ matrix.backend }}"
-          if [ "$BASE_VERSION" = "source" ]; then
-            if [ "${{ github.ref_type }}" = "tag" ]; then
-              echo "::error::Release tags must build on a published base, so the release is reproducible. Set the BASE_VERSION repo variable (e.g. 1.0.0)."
+          if [ -n "$RELEASE_VERSION" ]; then
+            if ! [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::A release version is three numbers, like 2.0.0 (got '$RELEASE_VERSION')."
               exit 1
             fi
-            git clone --depth 1 --branch "$BASE_REF" https://github.com/HartsyAI/SwarmUI-Worker-Base "$RUNNER_TEMP/base"
-            docker build --build-arg BACKEND=${{ matrix.backend }} -t "$base" "$RUNNER_TEMP/base"
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::Release candidates are built from main, so the release tag can point at the same commit."
+              exit 1
+            fi
+            if [ -z "$PINNED_BASE" ]; then
+              echo "::error::A release candidate is built on one exact base image. Set the BASE_IMAGE_COMFYUI and BASE_IMAGE_HARTSYINFERENCE repo variables to the base release (or release candidate) by digest."
+              exit 1
+            fi
+            echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
           else
-            docker pull "$base"
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           fi
 
+      # Plain `docker build` on the runner's daemon throughout, so the Build step can use the base image
+      # this step produced without a registry in between. Either way, the base repo ends up checked out at the
+      # base image's own commit, for the scripts this job borrows from it.
+      - name: Base image
+        id: base
+        run: |
+          fetch_base() {
+            # A fetch rather than `git clone --branch`, which takes a branch or tag but not a commit.
+            git init -q "$RUNNER_TEMP/base"
+            git -C "$RUNNER_TEMP/base" remote add origin "$BASE_REPO"
+            git -C "$RUNNER_TEMP/base" fetch -q --depth 1 origin "$1"
+            git -C "$RUNNER_TEMP/base" checkout -q FETCH_HEAD
+          }
+          if [ -n "$PINNED_BASE" ]; then
+            if [[ "$PINNED_BASE" != *@sha256:* ]]; then
+              echo "::error::The pinned base image must be given by digest (name@sha256:...), got '$PINNED_BASE'."
+              exit 1
+            fi
+            docker pull "$PINNED_BASE"
+            label() { docker inspect -f "{{ index .Config.Labels \"$1\" }}" "$PINNED_BASE"; }
+            if [ "$(label ai.hartsy.swarmui.backend)" != "${{ matrix.backend }}" ]; then
+              echo "::error::$PINNED_BASE is a '$(label ai.hartsy.swarmui.backend)' image, not ${{ matrix.backend }}."
+              exit 1
+            fi
+            base_version="$(label org.opencontainers.image.version)"
+            if [ -n "$RELEASE_VERSION" ] && ! [[ "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::A release candidate must be built on a base release or release candidate, but $PINNED_BASE is version '$base_version'."
+              exit 1
+            fi
+            fetch_base "$(label org.opencontainers.image.revision)"
+            base="$PINNED_BASE"
+          else
+            fetch_base "$BASE_REF"
+            base="swarmui-worker-base:source-${{ matrix.backend }}"
+            docker build --build-arg BACKEND=${{ matrix.backend }} --build-arg REVISION="$(git -C "$RUNNER_TEMP/base" rev-parse HEAD)" \
+              -t "$base" "$RUNNER_TEMP/base"
+          fi
+          echo "Building on $base"
+          echo "image=$base" >> "$GITHUB_OUTPUT"
+
       - name: Build
+        id: build
         run: |
           docker build -t "$LOCAL_TAG" \
-            --build-arg BASE_VERSION="$BASE_VERSION" \
-            --build-arg BACKEND=${{ matrix.backend }} \
-            --build-arg VERSION="${GITHUB_REF_NAME#v}" \
+            --build-arg BASE="${{ steps.base.outputs.image }}" \
+            --build-arg VERSION="${{ steps.version.outputs.version }}" \
             --build-arg REVISION=${{ github.sha }} .
 
+      # The worker's venv must hold exactly the Python packages its lock file names.
+      - name: Lock file
+        run: bash "$RUNNER_TEMP/base/tests/smoke/check_locks.sh" "$LOCAL_TAG" worker=/opt/worker/venv/bin/python:locks/runpod.txt
+
+      - name: Build manifest
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          docker run --rm --entrypoint cat "$LOCAL_TAG" /opt/worker/build-manifest.json > build-manifest.json
+          python3 - << 'EOF'
+          import json
+          manifest = json.load(open("build-manifest.json"))
+          assert manifest["provider"] == "runpod" and manifest["facts"]["backend"] == "${{ matrix.backend }}", manifest["facts"]
+          assert [layer["provider"] for layer in manifest["layers"]] == ["base", "runpod"], manifest["layers"]
+          assert manifest["facts"]["base_image"] == "${{ steps.base.outputs.image }}", manifest["facts"]
+          print(json.dumps({k: manifest[k] for k in ("facts", "layers", "python", "torch", "swarmui_commit", "comfyui_commit", "engines", "extensions")}, indent=2))
+          EOF
+
+      - name: Upload lock file and manifest
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: locks-${{ matrix.backend }}
+          path: |
+            locks-out/
+            build-manifest.json
+          if-no-files-found: ignore
+
+      # Runs even when the lock check failed, so one CI round reports both.
       - name: Smoke test (CPU)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash tests/smoke/smoke.sh "$LOCAL_TAG"
 
       - name: Upload smoke logs
@@ -99,6 +203,7 @@ jobs:
           path: smoke-container.log
           if-no-files-found: ignore
 
+      # No version tags here: see the Release workflow.
       - name: Image tags
         id: meta
         if: env.CAN_PUSH == 'true'
@@ -109,10 +214,9 @@ jobs:
             latest=false
             suffix=-${{ matrix.backend }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=ref,event=pr
-            type=edge,branch=main
+            type=edge,branch=main,enable=${{ github.event_name == 'push' }}
+            type=raw,value=rc-${{ steps.version.outputs.version }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Log in to Docker Hub
         if: env.CAN_PUSH == 'true'
@@ -121,7 +225,25 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Pushes the exact image the smoke test just passed, rather than rebuilding it.
+      # A candidate is what gets tested and then released as it is. Building it again for the same commit would put
+      # a different image under the same name, and the release could then ship one nobody tested.
+      - name: Refuse to replace this commit's release candidate
+        if: env.CAN_PUSH == 'true' && github.event_name == 'workflow_dispatch'
+        run: |
+          candidate="docker://docker.io/kalebbroo/swarmui-worker-runpod:rc-${{ steps.version.outputs.version }}-${{ matrix.backend }}"
+          if info="$(skopeo inspect --override-os linux --override-arch amd64 "$candidate" 2> inspect.err)"; then
+            built_from="$(jq -r '.Labels["org.opencontainers.image.revision"] // ""' <<< "$info")"
+            if [ "$built_from" = "$GITHUB_SHA" ]; then
+              echo "::error::A release candidate for this version already exists for this commit, and may be under test. Release it, or make the change you need on main and build a candidate from the new commit."
+              exit 1
+            fi
+            echo "Replacing the candidate built from $built_from."
+          elif ! grep -qi "manifest unknown" inspect.err; then
+            echo "::error::Could not tell whether a candidate already exists: $(cat inspect.err)"
+            exit 1
+          fi
+
+      # Pushes the exact image the lock check and smoke test just passed, rather than rebuilding it.
       - name: Push
         if: env.CAN_PUSH == 'true'
         env:
@@ -130,4 +252,5 @@ jobs:
           for tag in $TAGS; do
             docker tag "$LOCAL_TAG" "$tag"
             docker push "$tag"
+            echo "Pushed \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
           done
