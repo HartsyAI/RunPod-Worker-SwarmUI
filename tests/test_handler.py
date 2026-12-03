@@ -82,6 +82,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(handler_mod, "SUPERVISOR", sup)
     monkeypatch.setattr(handler_mod, "POD_ID", "abc123")
     monkeypatch.setattr(handler_mod, "BACKEND_RECHECK_SECONDS", 0.0)
+    monkeypatch.setattr(handler_mod, "LEASE_OPEN", False)
     return sup
 
 
@@ -130,6 +131,22 @@ def test_one_errored_reading_is_checked_again_before_refusing(fake):
     fake.then = [FakeBackends("errored", "a"), FakeBackends("errored", "b")]
     refused = asyncio.run(collect({"input": {"action": "lease"}}))[0]
     assert refused["error_id"] == "backend_failed" and refused["error"].endswith(": b")
+
+
+def test_a_busy_worker_never_hands_its_backend_errors_to_someone_else(fake):
+    async def body():
+        gen = handler_mod.handler({"input": {"action": "lease"}})
+        await gen.__anext__()
+        # The holder's backend fails mid-lease.
+        fake.backends = FakeBackends("errored", "secret from the holder's generation")
+        second = await collect({"input": {"action": "lease"}})
+        assert second == [{"success": False, "error": "A lease is already active on this worker", "error_id": "lease_busy"}]
+        health = (await collect({"input": {"action": "health"}}))[0]
+        assert "secret" not in str(health) and health["backends"]["status"] == "errored"
+        await gen.aclose()
+        await asyncio.sleep(0.05)  # the inner generator is finalized by the event loop
+        assert handler_mod.LEASE_OPEN is False
+    asyncio.run(body())
 
 
 @pytest.mark.parametrize("state", ["loading", "unknown"])

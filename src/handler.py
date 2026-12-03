@@ -38,6 +38,8 @@ BACKEND_RECHECK_SECONDS = 2.0
 log = logging.getLogger("runpod_worker")
 
 SUPERVISOR: Optional[BackgroundSupervisor] = None
+LEASE_OPEN = False
+"""True from the moment a lease is opened until its token is revoked. While it is, nobody else is told what the lease's backend printed."""
 POD_ID = os.environ.get("RUNPOD_POD_ID", "")
 
 
@@ -69,13 +71,17 @@ async def handler(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
             yield output
     elif action == "health":
         await SUPERVISOR.check_backends()
-        yield {"success": True, "worker_id": POD_ID, "version": WORKER_VERSION, "protocol": PROTOCOL_VERSION,
-               **SUPERVISOR.state_report()}
+        report = SUPERVISOR.state_report()
+        if LEASE_OPEN:
+            # The error text is what SwarmUI printed during the lease, which only the lease's holder may see.
+            report["backends"] = {**report["backends"], "error": ""}
+        yield {"success": True, "worker_id": POD_ID, "version": WORKER_VERSION, "protocol": PROTOCOL_VERSION, **report}
     else:
         yield _error(f"Unknown action '{action}'. This worker supports 'lease' and 'health'.", "unknown_action")
 
 
 async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
+    global LEASE_OPEN
     assert SUPERVISOR is not None
     config = SUPERVISOR.config
     job_input = job.get("input") or {}
@@ -83,6 +89,10 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
     requested = (_number(job_input.get("idle_seconds")), _number(job_input.get("startup_grace_seconds")),
                  _number(job_input.get("max_lease_seconds")))
     idle, grace, cap = SUPERVISOR.lease_limits(*requested)
+    if LEASE_OPEN:
+        # Checked first: a busy worker's backend error text belongs to the lease that is using it.
+        yield _error("A lease is already active on this worker", "lease_busy")
+        return
     # SwarmUI answering says nothing about its backends. A worker whose backend failed to start (a GPU
     # driver it cannot use, say) would take the lease and then fail every generation, so it refuses the
     # lease with the reason. A backend that is still loading is fine: the client waits for it.
@@ -104,6 +114,7 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
         # Worker concurrency is 1, so this only happens if RunPod ever hands a busy worker a second job.
         yield _error(str(ex), "lease_busy")
         return
+    LEASE_OPEN = True
     ended = False
     try:
         yield {
@@ -137,6 +148,7 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
 async def _revoke() -> None:
     """Ends the lease, finishing the revocation before any cancellation of this task goes through."""
     assert SUPERVISOR is not None
+    global LEASE_OPEN
     task = asyncio.ensure_future(SUPERVISOR.end_lease())
     try:
         await asyncio.shield(task)
@@ -150,6 +162,9 @@ async def _revoke() -> None:
         if not task.cancelled() and task.exception() is not None:
             log.error("Revoking the lease token failed: %s", task.exception())
         raise
+    finally:
+        if task.done():
+            LEASE_OPEN = False
 
 
 def main() -> int:
