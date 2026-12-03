@@ -26,15 +26,20 @@ import runpod
 
 from swarmui_worker import logs
 from swarmui_worker.config import ConfigError, WorkerConfig
-from swarmui_worker.supervisor import BackgroundSupervisor
+from swarmui_worker.supervisor import BACKENDS_ERRORED, BACKENDS_NONE, BackgroundSupervisor
 
 WORKER_VERSION = os.environ.get("WORKER_VERSION", "dev")
 PROTOCOL_VERSION = 2
 """Bumped whenever the lease output changes shape, so the client can refuse an incompatible worker."""
 
+BACKEND_RECHECK_SECONDS = 2.0
+"""How long a lease waits before believing a backend that just read as errored."""
+
 log = logging.getLogger("runpod_worker")
 
 SUPERVISOR: Optional[BackgroundSupervisor] = None
+LEASE_OPEN = False
+"""True from the moment a lease is opened until its token is revoked. While it is, nobody else is told what the lease's backend printed."""
 POD_ID = os.environ.get("RUNPOD_POD_ID", "")
 
 
@@ -65,12 +70,18 @@ async def handler(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
         async for output in _lease(job):
             yield output
     elif action == "health":
-        yield {"success": True, "worker_id": POD_ID, "version": WORKER_VERSION, "protocol": PROTOCOL_VERSION}
+        await SUPERVISOR.check_backends()
+        report = SUPERVISOR.state_report()
+        if LEASE_OPEN:
+            # The error text is what SwarmUI printed during the lease, which only the lease's holder may see.
+            report["backends"] = {**report["backends"], "error": ""}
+        yield {"success": True, "worker_id": POD_ID, "version": WORKER_VERSION, "protocol": PROTOCOL_VERSION, **report}
     else:
         yield _error(f"Unknown action '{action}'. This worker supports 'lease' and 'health'.", "unknown_action")
 
 
 async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
+    global LEASE_OPEN
     assert SUPERVISOR is not None
     config = SUPERVISOR.config
     job_input = job.get("input") or {}
@@ -78,12 +89,32 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
     requested = (_number(job_input.get("idle_seconds")), _number(job_input.get("startup_grace_seconds")),
                  _number(job_input.get("max_lease_seconds")))
     idle, grace, cap = SUPERVISOR.lease_limits(*requested)
+    if LEASE_OPEN:
+        # Checked first: a busy worker's backend error text belongs to the lease that is using it.
+        yield _error("A lease is already active on this worker", "lease_busy")
+        return
+    # SwarmUI answering says nothing about its backends. A worker whose backend failed to start (a GPU
+    # driver it cannot use, say) would take the lease and then fail every generation, so it refuses the
+    # lease with the reason. A backend that is still loading is fine: the client waits for it.
+    backends = await SUPERVISOR.check_backends()
+    if backends.status == BACKENDS_ERRORED:
+        # One errored reading can be a backend restarting; the worker's own start-up wants two in a row too.
+        await asyncio.sleep(BACKEND_RECHECK_SECONDS)
+        backends = await SUPERVISOR.check_backends()
+    if backends.status == BACKENDS_ERRORED:
+        yield _error("This worker's SwarmUI backend failed to start"
+                     + (f": {backends.error}" if backends.error else ". The worker's log has the reason."), "backend_failed")
+        return
+    if backends.status == BACKENDS_NONE:
+        yield _error("This worker's SwarmUI has no backend, so it cannot generate.", "backend_failed")
+        return
     try:
         lease = await SUPERVISOR.begin_lease()
     except RuntimeError as ex:
         # Worker concurrency is 1, so this only happens if RunPod ever hands a busy worker a second job.
         yield _error(str(ex), "lease_busy")
         return
+    LEASE_OPEN = True
     ended = False
     try:
         yield {
@@ -97,6 +128,9 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
             "idle_seconds": idle,
             "startup_grace_seconds": grace,
             "max_lease_seconds": cap,
+            # What the worker can do: "models" (where they come from, how many) and "backends" (their state).
+            # The same object from every provider's worker; see SwarmUI-Worker-Base.
+            **SUPERVISOR.state_report(),
         }
         reason = await SUPERVISOR.wait_for_release(*requested)
         # Revoke before reporting the release: a generator pauses at each yield, so revoking after it
@@ -114,6 +148,7 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
 async def _revoke() -> None:
     """Ends the lease, finishing the revocation before any cancellation of this task goes through."""
     assert SUPERVISOR is not None
+    global LEASE_OPEN
     task = asyncio.ensure_future(SUPERVISOR.end_lease())
     try:
         await asyncio.shield(task)
@@ -127,6 +162,9 @@ async def _revoke() -> None:
         if not task.cancelled() and task.exception() is not None:
             log.error("Revoking the lease token failed: %s", task.exception())
         raise
+    finally:
+        if task.done():
+            LEASE_OPEN = False
 
 
 def main() -> int:

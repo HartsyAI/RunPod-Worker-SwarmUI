@@ -7,30 +7,18 @@
 #               gateway with a fixed token (in SWARMUI_WORKER_CONFIG, set when the pod is created).
 #
 # Set SWARM_MODE=serverless or SWARM_MODE=pod to force a mode.
+#
+# Models live on the network volume. The worker finds them itself when it starts (see the base image's
+# README): a volume_path in the worker config is the only place searched, and otherwise RunPod's usual
+# mount points are, which the image names in SWARMUI_VOLUME_MOUNTS: /runpod-volume (serverless) and
+# /workspace (pods). An invalid worker config stops the worker at that point, with the reason.
 set -euo pipefail
 
 MODE="${SWARM_MODE:-auto}"
 if [ "$MODE" = "auto" ]; then
     if [ -n "${RUNPOD_ENDPOINT_ID:-}" ]; then MODE=serverless; else MODE=pod; fi
 fi
-
-# Models live on the network volume. Serverless mounts it at /runpod-volume, pods usually at
-# /workspace. Version 1 of this image installed SwarmUI onto the volume, so its models are under
-# SwarmUI/Models; that layout is checked first so existing volumes keep working unchanged.
-if [ -z "${SWARMUI_MODEL_ROOT:-}" ]; then
-    # An invalid worker config stops the container here, with the reason.
-    configured="$(/opt/worker/venv/bin/python -m swarmui_worker.startup volume_path)"
-    for volume in "$configured" /runpod-volume /workspace; do
-        [ -n "$volume" ] || continue
-        for candidate in "$volume/SwarmUI/Models" "$volume/Models"; do
-            if [ -d "$candidate" ]; then
-                export SWARMUI_MODEL_ROOT="$candidate"
-                break 2
-            fi
-        done
-    done
-fi
-echo "SwarmUI worker (RunPod) starting in '$MODE' mode; models: ${SWARMUI_MODEL_ROOT:-<image default, no volume found>}"
+echo "SwarmUI worker (RunPod) starting in '$MODE' mode"
 
 case "$MODE" in
     serverless)

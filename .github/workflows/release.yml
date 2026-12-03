@@ -1,0 +1,70 @@
+name: Release
+
+# A release is a promotion, never a build. Pushing the tag v<version> gives the release candidate that
+# CI already built and tested for this exact commit (rc-<version>-<backend>) its release tags:
+#   <version>-<backend> and <major>.<minor>-<backend>
+# The image is copied by digest, so what is released is byte for byte what was tested.
+#
+# To release: run the CI workflow by hand from main with the version, test the rc images it pushes,
+# then tag that same commit v<version> and push the tag.
+#
+# It stops when there is no candidate, when the candidate was built from another commit, and when the
+# release tag already exists as a different image. Every image is checked before any is copied, so a
+# release is never half published; a re-run after a failed copy finishes the promotion. The checks and the
+# copy are in scripts/release_promote.sh.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [comfyui, hartsyinference]
+    env:
+      REPO: docker.io/kalebbroo/swarmui-worker-runpod
+      BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check publishing is set up
+        if: ${{ vars.PUBLISH_IMAGES != 'true' }}
+        run: |
+          echo "::error::Set the PUBLISH_IMAGES repo variable to 'true' and the Docker Hub secrets before releasing."
+          exit 1
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: echo "$DOCKERHUB_TOKEN" | skopeo login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+      - name: Check the candidate can be promoted
+        run: bash scripts/release_promote.sh check
+
+  promote:
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [comfyui, hartsyinference]
+    env:
+      REPO: docker.io/kalebbroo/swarmui-worker-runpod
+      BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: echo "$DOCKERHUB_TOKEN" | skopeo login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+      - name: Promote the tested candidate
+        run: bash scripts/release_promote.sh copy
