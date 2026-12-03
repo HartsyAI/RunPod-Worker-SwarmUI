@@ -1,4 +1,4 @@
-"""docker/release_promote.sh against a stand-in for skopeo and a registry kept in a folder. Needs bash and jq."""
+"""scripts/release_promote.sh against a stand-in for skopeo and a registry kept in a folder. Needs bash and jq."""
 
 from __future__ import annotations
 
