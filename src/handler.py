@@ -20,6 +20,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from typing import Any, AsyncGenerator, Optional
 
 import runpod
@@ -82,6 +83,7 @@ async def handler(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
 
 async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
     global LEASE_OPEN
+    requested_at = time.monotonic()
     assert SUPERVISOR is not None
     config = SUPERVISOR.config
     job_input = job.get("input") or {}
@@ -108,6 +110,10 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
     if backends.status == BACKENDS_NONE:
         yield _error("This worker's SwarmUI has no backend, so it cannot generate.", "backend_failed")
         return
+    report = SUPERVISOR.state_report()
+    if os.environ.get("SWARMUI_REQUIRE_MODEL_FILES", "").lower() in ("true", "1") and not report["models"]["files"]:
+        yield _error("This endpoint requires preinstalled models, but the worker found no model files. Check its volume and model root.", "models_missing")
+        return
     try:
         lease = await SUPERVISOR.begin_lease()
     except RuntimeError as ex:
@@ -115,6 +121,8 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
         yield _error(str(ex), "lease_busy")
         return
     LEASE_OPEN = True
+    opened_at = time.monotonic()
+    log.info("Lease %d ready after %.3fs of preflight, model files %d", lease.lease_number, opened_at - requested_at, report["models"]["files"])
     ended = False
     try:
         yield {
@@ -130,7 +138,7 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
             "max_lease_seconds": cap,
             # What the worker can do: "models" (where they come from, how many) and "backends" (their state).
             # The same object from every provider's worker; see SwarmUI-Worker-Base.
-            **SUPERVISOR.state_report(),
+            **report,
         }
         reason = await SUPERVISOR.wait_for_release(*requested)
         # Revoke before reporting the release: a generator pauses at each yield, so revoking after it
@@ -142,7 +150,7 @@ async def _lease(job: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
         # Cancellation and errors land here.
         if not ended:
             await _revoke()
-        log.info("Lease %d for job %s finished", lease.lease_number, job.get("id", "?"))
+        log.info("Lease %d for job %s finished after %.3fs", lease.lease_number, job.get("id", "?"), time.monotonic() - opened_at)
 
 
 async def _revoke() -> None:
@@ -185,7 +193,9 @@ def main() -> int:
         return 2
     SUPERVISOR = BackgroundSupervisor(config)
     try:
+        started_at = time.monotonic()
         SUPERVISOR.start()
+        log.info("Worker supervisor initialized in %.3fs", time.monotonic() - started_at)
         runpod.serverless.start({"handler": handler, "return_aggregate_stream": True})
     finally:
         SUPERVISOR.stop()

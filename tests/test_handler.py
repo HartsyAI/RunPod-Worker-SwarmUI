@@ -100,6 +100,20 @@ def test_lease_streams_address_then_release(fake):
     assert fake.began == 1 and fake.ended == 1
 
 
+@pytest.mark.parametrize("required", ["true", "1", "false", ""])
+def test_required_models_checked_before_opening_the_lease(fake, monkeypatch, required):
+    monkeypatch.setenv("SWARMUI_REQUIRE_MODEL_FILES", required)
+    report = fake.state_report()
+    report["models"]["files"] = 0
+    monkeypatch.setattr(fake, "state_report", lambda: report)
+    first = asyncio.run(collect({"input": {"action": "lease"}}))[0]
+    if required in ("true", "1"):
+        assert first["error_id"] == "models_missing"
+        assert fake.began == 0 and fake.ended == 0
+    else:
+        assert first["success"] and fake.ended == 1
+
+
 def test_lease_reports_the_workers_models_and_backends(fake):
     first = asyncio.run(collect({"input": {"action": "lease"}}))[0]
     assert first["models"] == {"status": "ready", "root": "/runpod-volume/Models", "files": 3, "hidden_baked_files": 0, "detail": ""}
