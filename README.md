@@ -72,6 +72,7 @@ These are environment variables on the endpoint or pod. The defaults suit most s
 | Variable | Default | Meaning |
 |---|---|---|
 | `SWARMUI_IDLE_SECONDS` | `120` | Serverless only. How long a worker may sit with no generation before it shuts down. Lower saves money; higher avoids cold starts between bursts. |
+| `SWARMUI_REQUIRE_MODEL_FILES` | `false` | Set to `true` for endpoints that depend on preinstalled models. An empty model tree returns `models_missing` before a lease opens. This counts all model files, so check the required checkpoint and components separately. Leave off when models are downloaded after startup. |
 | `SWARMUI_STARTUP_GRACE_SECONDS` | `600` | Serverless only. How long a new worker waits for its first generation. |
 | `SWARMUI_MAX_LEASE_SECONDS` | `3600` | Serverless only. Longest a single lease lasts (`0` means no limit). It never interrupts a running generation: the lease ends at the next idle moment after the cap. Keep the endpoint's execution timeout above it. |
 | `SWARMUI_MODEL_ROOT` | detected on the volume | The Models folder to use, exactly as given. Set it only to override the detection. |
