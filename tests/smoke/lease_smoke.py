@@ -55,6 +55,15 @@ async def drive(config: WorkerConfig) -> None:
         assert await status(s, base, token) == 200, "lease token rejected"
         assert await status(s, base) == 401, "request without a token accepted"
         assert await status(s, base, "wrong") == 401, "wrong token accepted"
+        if EXPECT_MODEL_FILES and config.shadow_models:
+            headers = {"Authorization": f"Bearer {token}"}
+            async with s.post(base + "/API/GetNewSession", json={}, headers=headers) as response:
+                session_id = (await response.json(content_type=None))["session_id"]
+            async with s.post(base + "/API/ListServerSettings", json={"session_id": session_id}, headers=headers) as response:
+                settings = (await response.json(content_type=None))["settings"]
+            metadata = settings["metadata"]["value"]
+            assert metadata["imagemetadataincludemodelhash"]["value"] is False, "cold workers hash linked checkpoints"
+            assert metadata["editmetadatawritejson"]["value"] is True, "cold workers rewrite linked checkpoints"
         # Leave the authenticated generation socket silent before the first request. The
         # real gateway should emit a control frame without creating a job or extending the lease.
         async with s.ws_connect(base + "/API/GenerateText2ImageWS", headers={"Authorization": f"Bearer {token}"},
