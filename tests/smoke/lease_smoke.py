@@ -55,6 +55,14 @@ async def drive(config: WorkerConfig) -> None:
         assert await status(s, base, token) == 200, "lease token rejected"
         assert await status(s, base) == 401, "request without a token accepted"
         assert await status(s, base, "wrong") == 401, "wrong token accepted"
+        # Leave the authenticated generation socket silent before the first request. The
+        # real gateway should emit a control frame without creating a job or extending the lease.
+        async with s.ws_connect(base + "/API/GenerateText2ImageWS", headers={"Authorization": f"Bearer {token}"},
+                                autoping=False) as socket:
+            frame = await socket.receive(timeout=30)
+            assert frame.type == aiohttp.WSMsgType.PING, f"no worker heartbeat, frame type {frame.type}"
+            await socket.pong(frame.data)
+            print("LEASE HEARTBEAT PASS", flush=True)
     last = await gen.__anext__()
     assert last.get("released") and last["reason"] == "startup_grace_expired", last
     async with aiohttp.ClientSession() as s:

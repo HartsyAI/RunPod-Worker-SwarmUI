@@ -87,13 +87,14 @@ chmod -R a+rX "$MODELS"
 echo "== Serverless lease =="
 # The image ships its backend in its GPU form; this lease runs it in the CPU form the build's own boot uses.
 # shellcheck disable=SC2016
-out="$(docker run --rm -i -e SWARMUI_STARTUP_GRACE_SECONDS=10 -e SWARMUI_POLL_INTERVAL=1 \
+out="$(docker run --rm -i -e SWARMUI_STARTUP_GRACE_SECONDS=35 -e SWARMUI_POLL_INTERVAL=1 \
     -v "$MODELS:/runpod-volume:ro" -e SWARMUI_MODEL_ROOT=/runpod-volume/Models -e SMOKE_EXPECT_MODEL_FILES=1 \
     --entrypoint /bin/sh "$IMAGE" -c 'python3 /build/backends.py "$1" --prewarm && exec /opt/worker/venv/bin/python -' sh "$BACKEND" \
     < tests/smoke/lease_smoke.py 2>&1)" \
     || { echo "$out" >> "$LOG"; fail "lease smoke failed (see $LOG)"; }
 echo "$out" >> "$LOG"
 grep -q "LEASE SMOKE PASS" <<< "$out" || fail "lease smoke did not complete"
+grep -q "LEASE HEARTBEAT PASS" <<< "$out" || fail "no WebSocket heartbeat on the idle lease"
 
 echo "== Serverless lease on a worker whose backend cannot start =="
 out="$(docker run --rm -i -e SWARMUI_POLL_INTERVAL=1 -e SMOKE_EXPECT=backend_failed \
