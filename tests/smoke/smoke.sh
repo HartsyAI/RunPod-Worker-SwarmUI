@@ -4,7 +4,7 @@
 #      and stops on an invalid config.
 #   2. Serverless: drives one real lease through the handler (tests/smoke/lease_smoke.py): the lease
 #      token opens the gateway, no token is refused, the token dies when the lease releases, and the
-#      lease reports the worker's backends and the models on its volume.
+#      lease reports the worker's backends and models. It also stages a fixture after startup.
 #   3. Serverless, as shipped: this runner has no GPU, so the image's backend cannot start. The worker
 #      must refuse the lease and say why, not hand out a worker that cannot generate.
 #   4. Pod: starts standalone mode and checks the gateway refuses requests without the token.
@@ -88,12 +88,14 @@ echo "== Serverless lease =="
 # The image ships its backend in its GPU form; this lease runs it in the CPU form the build's own boot uses.
 # shellcheck disable=SC2016
 out="$(docker run --rm -i -e SWARMUI_STARTUP_GRACE_SECONDS=35 -e SWARMUI_POLL_INTERVAL=1 \
+    -e SWARMUI_MODEL_CACHE_ROOT=/tmp/smoke-model-cache \
     -v "$MODELS:/runpod-volume:ro" -e SWARMUI_MODEL_ROOT=/runpod-volume/Models -e SMOKE_EXPECT_MODEL_FILES=1 \
     --entrypoint /bin/sh "$IMAGE" -c 'python3 /build/backends.py "$1" --prewarm && exec /opt/worker/venv/bin/python -' sh "$BACKEND" \
     < tests/smoke/lease_smoke.py 2>&1)" \
     || { echo "$out" >> "$LOG"; fail "lease smoke failed (see $LOG)"; }
 echo "$out" >> "$LOG"
 grep -q "LEASE SMOKE PASS" <<< "$out" || fail "lease smoke did not complete"
+grep -q "LEASE MODEL PREPARATION PASS" <<< "$out" || fail "lease did not prepare and clean up the model fixture"
 grep -q "LEASE HEARTBEAT PASS" <<< "$out" || fail "no WebSocket heartbeat on the idle lease"
 
 echo "== Serverless lease on a worker whose backend cannot start =="
